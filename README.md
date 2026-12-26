@@ -176,15 +176,15 @@ encoder, assembles all three memory decoders, and verifies the output under a
 package. All six default games must be present; individual PRG paths can also be
 passed on the command line.
 
-The [previous release](benchmarks/cycle-aware.csv) packed the six games into
+The [1.3.2 release](benchmarks/baseline.csv) packed the six games into
 150,888 bytes. [Version 1.4](benchmarks/decoder-loops.csv) uses 149,875 bytes,
 saving 1,013 bytes (0.67%). The following measurements use $0214 without INPLACE.
 
 | NMOS 6502 decoder | Bytes before / after | Cycles before | Cycles after | Cycles saved |
 |---|---:|---:|---:|---:|
-| Regular | 198 / 199 | 5,878,741 | 5,516,263 | 6.17% |
-| Small | 177 / 177 | 5,957,061 | 5,736,247 | 3.71% |
-| Extreme | 245 / 243 | 5,523,956 | 5,241,141 | 5.12% |
+| Regular | 198 / 199 | 5,901,902 | 5,516,263 | 6.53% |
+| Small | 177 / 177 | 5,979,258 | 5,736,247 | 4.06% |
+| Extreme | 245 / 243 | 5,550,884 | 5,241,141 | 5.58% |
 
 Regular and extreme copy two bytes per full literal or LZ iteration.
 Regular and small reuse the RLE loop for 256 zeros. Extreme patches four
@@ -224,8 +224,21 @@ an SFX payload can depend on the comparison byte in its own loader.
 Run `python tools/verify_parsers.py --baseline-ref 16f7376` to compare
 C, Go and Java across five modes and execute the SFX programs under py65.
 
-TSCrunch is designed for ultra-fast decrunching while keeping a decent compression ratio. Being a byte-cruncher, it falls short of popular bit-crunchers, such as exomizer or B2, when comparing compression efficiency, but it is usually much faster at decoding. Furthermore, you can expect a 20% to 40% speed bump compared to popular byte-crunchers with similar compression efficiency.
-The following benchmark compares TSCrunch performance with those of a fast byte-cruncher, TinyCrunch, and a two fast bit-crunchers, B2 and dali, on a real-case compression scenario: Chopper Command, from the same author.
+### Chopper Command
 
-![benchmark](https://user-images.githubusercontent.com/52791690/161444947-1e01a5b1-f89d-4ef1-bd17-54d563cdd670.png)
+TSCrunch 1.4 packs the 46,911-byte game into 12,499 bytes. Extreme decodes
+it in 708,709 cycles (15.11 cycles per byte), saving 45,060 cycles over
+Extreme in 1.3.2. Dali produces the smallest stream at 10,480 bytes.
 
+![Chopper Command packed bytes and NMOS 6502 decode cycles for TSCrunch 1.4 and 1.3.2, TinyCrunch, Dali and B2](benchmark.png)
+
+[Full benchmark results](benchmarks/chopper-command.csv) include decoder
+sizes and cycles per byte. The input is the same PRG as the `kabutocrunch`
+case above. Each decoder starts at `$0214` with the packed stream ending
+just before `$FFF0`. Counts include pointer setup, the call and return.
+Packed sizes exclude the two-byte PRG load address. Each run reproduced
+the original payload byte for byte under py65.
+
+The comparison uses TinyCrunch 1.2's fast decoder, the B2 decoder from
+December 2014 and Dali 0.3 with in-place decoding disabled. To repeat
+the TSCrunch measurements, run `python tools/benchmark_cycles.py path/to/game.prg`.

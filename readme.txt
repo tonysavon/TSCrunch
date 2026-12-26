@@ -140,18 +140,18 @@ decruncher.asm is the recommended decruncher for the general case, but other tha
 Performance
 ===========
 
-TSCrunch is designed for ultra-fast decrunching while keeping a decent compression ratio. Being a byte-cruncher, it falls short of popular bit-crunchers, such as exomizer or B2, when comparing compression efficiency, but it is usually much faster at decoding. Furthermore, you can expect a 20% to 40% speed bump compared to popular byte-crunchers with similar compression efficiency.
-The following benchmark compares TSCrunch performance with those of a fast byte-cruncher, TinyCrunch, and a fast bit-cruncher, B2, on a real-case compression scenario: Chopper Command, from the same author.
+Chopper Command - 46,911 bytes, excluding the PRG load address.
 
-
-Chopper Command - Raw encoding	 - game prg
-			
-		Tscrunch 1.3		TinyCrunch 1.2		B2
-Size		46913			46913			46913
-Crunched size	12506			15419			11181
-% of original	26.66%			32.87%			23.83%
-Decrunch cycles	754733			1133039			1694585
-Cycles per byte	16.08792872		24.15191951		36.12186388
+Standalone decoder          Packed bytes     Cycles    Cycles/byte
+TSCrunch 1.4 Extreme              12,499    708,709        15.1075
+TSCrunch 1.4 Regular              12,499    754,642        16.0867
+TSCrunch 1.4 Small                12,499    776,846        16.5600
+TSCrunch 1.3.2 Extreme            12,500    753,769        16.0681
+TSCrunch 1.3.2 Regular            12,500    805,963        17.1807
+TSCrunch 1.3.2 Small              12,500    816,409        17.4034
+TinyCrunch 1.2 Fast               15,417  1,133,184        24.1560
+Dali 0.3                          10,480  1,385,472        29.5341
+B2                                11,181  1,701,883        36.2790
 
 
 Changelog
