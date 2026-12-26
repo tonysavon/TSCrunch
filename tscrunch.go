@@ -1,5 +1,5 @@
 /*
-TSCrunch v1.3.2 binary cruncher, by Antonio Savona
+TSCrunch v1.4 binary cruncher, by Antonio Savona
 */
 
 package main
@@ -11,10 +11,8 @@ import (
 	"io/ioutil"
 	"math"
 	"os"
-	"runtime"
 	"sort"
 	"strconv"
-	"sync"
 	"time"
 )
 
@@ -41,11 +39,6 @@ type crunchCtx struct {
 	usePrefixArray bool
 }
 
-type edge struct {
-	n0 int
-	n1 int
-}
-
 type token struct {
 	tokentype byte
 	size      int
@@ -54,19 +47,13 @@ type token struct {
 	i         int
 }
 
-type tokenEntry struct {
-	e edge
-	t token
-}
-
 type lzCandidates struct {
 	short token
 	long  token
 }
 
 // shortestPathForward computes the exact shortest path in input-position
-// order. transitions contains only specialized tokens; literal transitions are
-// generated directly while visiting each position. A specialized token still
+// order. Generate one row at a time and reuse its storage. A specialized token still
 // suppresses the literal with the same start and end, exactly as the old gap
 // closing pass did.
 //
@@ -75,7 +62,9 @@ type lzCandidates struct {
 // arrivals prefer the predecessor with lower accumulated cost, matching the
 // order in which Dijkstra settled them; equal predecessor costs keep the first
 // arrival, retaining the original strict-less tie rule.
-func shortestPathForward(transitions []token, starts []int, inputSize int) ([]token, int64, bool) {
+func shortestPathForward(src []byte, ctx *crunchCtx, limit int) ([]token, int64, bool) {
+	inputSize := len(src)
+	var scratch [LONGESTLONGLZ + 2]token
 	const unreachable = int64(math.MaxInt64)
 
 	cost := make([]int64, inputSize+1)
@@ -106,22 +95,29 @@ func shortestPathForward(transitions []token, starts []int, inputSize int) ([]to
 			continue
 		}
 		var specializedLiteralLengths uint32
-		for index := starts[position]; index < starts[position+1]; index++ {
-			transition := transitions[index]
+		for _, transition := range candidateRow(src, position, ctx, scratch[:0], limit) {
 			destination := position + transition.size
-			relax(position, destination, tokenCost(position, destination, transition.tokentype), transition)
+			relax(position, destination, tokenCost(ctx, position, destination, transition.tokentype), transition)
 			if transition.size <= LONGESTLITERAL {
 				specializedLiteralLengths |= uint32(1) << uint(transition.size)
 			}
 		}
-		literalLimit := min(LONGESTLITERAL, inputSize-position)
-		for size := 1; size <= literalLimit; size++ {
+		literalLimit := min(limit, inputSize-position)
+		count := literalLimit
+		if !ctx.SFX && inputSize-position >= 128 {
+			count++ // standalone $80 literal
+		}
+		for index := 1; index <= count; index++ {
+			size := index
+			if index > literalLimit {
+				size = 128
+			}
 			destination := position + size
-			if specializedLiteralLengths&(uint32(1)<<uint(size)) != 0 {
+			if size <= LONGESTLITERAL && specializedLiteralLengths&(uint32(1)<<uint(size)) != 0 {
 				continue
 			}
 			literal := LIT(position, size)
-			relax(position, destination, tokenCost(position, destination, literal.tokentype), literal)
+			relax(position, destination, tokenCost(ctx, position, destination, literal.tokentype), literal)
 		}
 	}
 
@@ -152,7 +148,6 @@ const MINLZ = 3
 const MINLZOFFSET = 2
 const LZOFFSET = 256
 const LONGLZOFFSET = 32767
-const LZ2OFFSET = 94
 
 const RLEMASK = 0x81
 const LZMASK = 0x80
@@ -236,11 +231,29 @@ func findOptimalZeroRun(src []byte) int {
 	return LONGESTRLE
 }
 
-func tokenCost(n0, n1 int, t byte) int64 {
+func tokenCost(ctx *crunchCtx, n0, n1 int, t byte) int64 {
 	// Packed bytes dominate; ties use twice the estimated extreme-decoder
 	// cycles. Length parity is included, page crossings are not modeled.
 	size := int64(n1 - n0)
 	mdiv := int64(1) << 32
+	if ctx.SFX {
+		// SFX cycles without page crossings or relocation.
+		stack := int64(ctx.SFXMODE)
+		switch t {
+		case LZID:
+			return 2*mdiv + 60 - stack + (17+stack)*size
+		case LONGLZID:
+			return 3*mdiv + 78 + (17+stack)*size
+		case RLEID:
+			return 2*mdiv + 47 + stack + 11*size
+		case ZERORUNID:
+			return mdiv + 54 + stack + 11*size
+		case LZ2ID:
+			return mdiv + 82
+		case LITERALID:
+			return mdiv*(size+1) + 43 + (16+2*stack)*size
+		}
+	}
 	switch t {
 	case LZID:
 		return mdiv*2 + 156 + 31*size - 7*(size&1)
@@ -322,12 +335,17 @@ func findLZCandidates(src []byte, i int, minlz int, ctx *crunchCtx) lzCandidates
 	x0 := max(0, i-LONGLZOFFSET)
 	if ctx.usePrefixArray {
 		var key [MINLZ]byte
-		copy(key[:], prefix)
+		// The final triple includes the first different byte after a run.
+		shift := minlz - MINLZ
+		copy(key[:], prefix[shift:])
 		parray := ctx.prefixArray[key]
-		for o := sort.SearchInts(parray, i) - 1; o >= 0 && parray[o] >= x0; o-- {
-			j := parray[o]
+		for o := sort.SearchInts(parray, i+shift) - 1; o >= 0 && parray[o] >= x0+shift; o-- {
+			j := parray[o] - shift
 			if j+minlz <= len(src) && bytes.Equal(src[j:j+minlz], prefix) {
 				considerLZCandidate(src, i, j, minlz, &candidates)
+				if candidates.long.size == LONGESTLONGLZ || i+candidates.long.size == len(src) {
+					break
+				}
 			}
 		}
 	} else {
@@ -338,6 +356,9 @@ func findLZCandidates(src []byte, i int, minlz int, ctx *crunchCtx) lzCandidates
 				break
 			}
 			considerLZCandidate(src, i, x0+found, minlz, &candidates)
+			if candidates.long.size == LONGESTLONGLZ || i+candidates.long.size == len(src) {
+				break
+			}
 			x1 = x0 + found + minlz - 1
 		}
 	}
@@ -379,7 +400,7 @@ func ZERORUN(src []byte, i int, optimalRun int) token {
 	return zero
 }
 
-func LZ2(src []byte, i int, size int, offset int) token {
+func LZ2(src []byte, i int, size int, offset int, limit int) token {
 	var lz2 token
 	lz2.tokentype = LZ2ID
 	lz2.offset = -1
@@ -387,7 +408,7 @@ func LZ2(src []byte, i int, size int, offset int) token {
 	lz2.i = i
 	if i >= 0 {
 		if i+2 <= len(src) {
-			leftbound := max(0, i-LZ2OFFSET)
+			leftbound := max(0, i-(125-limit))
 			lpart := src[leftbound : i+1]
 			o := bytes.LastIndex(lpart, src[i:i+2])
 			if o >= 0 {
@@ -410,9 +431,8 @@ func LIT(i int, size int) token {
 	return lit
 }
 
-// crunchAtByteWorker processes a single source position and returns any tokens found.
-func crunchAtByteWorker(src []byte, i int, ctx *crunchCtx) []tokenEntry {
-	entries := []tokenEntry{}
+// candidateRow reuses the caller’s scratch space for one source position.
+func candidateRow(src []byte, i int, ctx *crunchCtx, entries []token, limit int) []token {
 	rle := RLE(src, i, 0, 0)
 	rlesize := min(rle.size, LONGESTRLE)
 	var lz lzCandidates
@@ -421,32 +441,32 @@ func crunchAtByteWorker(src []byte, i int, ctx *crunchCtx) []tokenEntry {
 		lz = findLZCandidates(src, i, max(rlesize+1, MINLZ), ctx)
 	}
 	if len(src)-i >= 2 {
-		lz2 = LZ2(src, i, 0, 0)
+		lz2 = LZ2(src, i, 0, 0, limit)
 	}
 	zero := ZERORUN(src, i, ctx.optimalRun)
 	for size := lz.short.size; size >= MINLZ && size > rlesize; size-- {
 		tokenCopy := makeLZ(i, size, lz.short.offset, LZID)
-		entries = append(entries, tokenEntry{e: edge{i, i + size}, t: tokenCopy})
+		entries = append(entries, tokenCopy)
 	}
 	// A long edge ending where a short edge ends is strictly more expensive.
 	// Only expose long prefixes that reach a destination unavailable to short.
 	longMinimum := max(max(MINLZ, rlesize+1), lz.short.size+1)
 	for size := lz.long.size; size >= longMinimum; size-- {
 		tokenCopy := makeLZ(i, size, lz.long.offset, LONGLZID)
-		entries = append(entries, tokenEntry{e: edge{i, i + size}, t: tokenCopy})
+		entries = append(entries, tokenCopy)
 	}
 	if rle.size > LONGESTRLE {
-		entries = append(entries, tokenEntry{e: edge{i, i + LONGESTRLE}, t: RLE(src, -1, LONGESTRLE, src[i])})
+		entries = append(entries, RLE(src, -1, LONGESTRLE, src[i]))
 	} else {
 		for size := rle.size; size >= MINRLE; size-- {
-			entries = append(entries, tokenEntry{e: edge{i, i + size}, t: RLE(src, -1, size, src[i])})
+			entries = append(entries, RLE(src, -1, size, src[i]))
 		}
 	}
 	if lz2.size == 2 {
-		entries = append(entries, tokenEntry{e: edge{i, i + 2}, t: lz2})
+		entries = append(entries, lz2)
 	}
 	if zero.size != 0 {
-		entries = append(entries, tokenEntry{e: edge{i, i + ctx.optimalRun}, t: zero})
+		entries = append(entries, zero)
 	}
 
 	// The old edge map retained the last token written for each destination.
@@ -454,7 +474,7 @@ func crunchAtByteWorker(src []byte, i int, ctx *crunchCtx) []tokenEntry {
 	var slotByLength [257]uint16
 	compacted := entries[:0]
 	for _, entry := range entries {
-		size := entry.t.size
+		size := entry.size
 		if slot := slotByLength[size]; slot != 0 {
 			compacted[int(slot)-1] = entry
 		} else {
@@ -553,66 +573,29 @@ func crunch(src []byte, ctx *crunchCtx) []byte {
 		src = src[:len(src)-1]
 	}
 
-	ctx.optimalRun = findOptimalZeroRun(src)
+	ctx.optimalRun = 256
+	if ctx.SFX {
+		ctx.optimalRun = findOptimalZeroRun(src)
+	}
 	if ctx.usePrefixArray {
 		fillPrefixArray(src, ctx)
 	}
 
 	if !ctx.QUIET {
-		fmt.Print("Populating LZ layer")
-	}
-	tm := time.Now()
-
-	// Generate one deterministic candidate row per source position.
-	numWorkers := runtime.GOMAXPROCS(0)
-	jobs := make(chan int, numWorkers*2)
-	rows := make([][]tokenEntry, len(src))
-
-	// Launch workers.
-	var wg sync.WaitGroup
-	for w := 0; w < numWorkers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := range jobs {
-				rows[i] = crunchAtByteWorker(src, i, ctx)
-			}
-		}()
-	}
-
-	// Send jobs.
-	for i := 0; i < len(src); i++ {
-		jobs <- i
-	}
-	close(jobs)
-	wg.Wait()
-	// --- End worker pool ---
-
-	starts := make([]int, len(src)+1)
-	transitionCount := 0
-	for position, row := range rows {
-		starts[position] = transitionCount
-		transitionCount += len(row)
-	}
-	starts[len(src)] = transitionCount
-	transitions := make([]token, 0, transitionCount)
-	for _, row := range rows {
-		for _, entry := range row {
-			transitions = append(transitions, entry.t)
-		}
-	}
-	rows = nil
-
-	if !ctx.QUIET {
-		if ctx.STATS {
-			fmt.Println(" ...", time.Since(tm))
-		} else {
-			fmt.Println()
-		}
 		fmt.Print("Computing optimal parse")
 	}
-	tm = time.Now()
-	token_list, _, found := shortestPathForward(transitions, starts, len(src))
+	tm := time.Now()
+	limit := LONGESTLITERAL
+	token_list, best, found := shortestPathForward(src, ctx, limit)
+	if ctx.SFX && found {
+		// Keep the earlier split on equal packed sizes.
+		for _, candidate := range []int{48, 80, 96} {
+			tokens, cost, ok := shortestPathForward(src, ctx, candidate)
+			if ok && cost>>32 < best>>32 {
+				token_list, best, limit = tokens, cost, candidate
+			}
+		}
+	}
 	if !found {
 		fmt.Println("No valid path found")
 		os.Exit(1)
@@ -651,16 +634,12 @@ func crunch(src []byte, ctx *crunchCtx) []byte {
 		crunched = append(crunched, TERMINATOR)
 		crunched = append(crunched, remainder[1:]...)
 		crunched = append(remainder[:1], crunched...)
-		crunched = append([]byte{byte(ctx.optimalRun - 1)}, crunched...)
 		crunched = append(ctx.addr, crunched...)
 	} else {
 		for _, t := range token_list {
 			crunched = append(crunched, tokenPayload(src, t)...)
 		}
-		crunched = append(crunched, TERMINATOR)
-		if !ctx.SFX {
-			crunched = append([]byte{byte(ctx.optimalRun - 1)}, crunched...)
-		}
+		crunched = append(crunched, byte(limit+1))
 	}
 
 	ctx.crunchedSize = len(crunched)
@@ -675,6 +654,7 @@ func crunch(src []byte, ctx *crunchCtx) []byte {
 			startAddress := 0x10000 - len(crunched)
 			transfAddress := fileLen + 0x6ff
 
+			boot[0x35+gap] = byte(limit + 1) // CMP immediate
 			boot[0x1e+gap] = byte(transfAddress & 0xff)
 			boot[0x1f+gap] = byte(transfAddress >> 8)
 			boot[0x3f+gap] = byte(startAddress & 0xff)
@@ -690,6 +670,7 @@ func crunch(src []byte, ctx *crunchCtx) []byte {
 			startAddress := 0x10000 - len(crunched)
 			transfAddress := fileLen + 0x6ff
 
+			boot[0x3f] = byte(limit + 1) // CMP immediate
 			boot[0x26] = byte(transfAddress & 0xff)
 			boot[0x27] = byte(transfAddress >> 8)
 			boot[0x21] = byte(startAddress & 0xff)
@@ -714,7 +695,7 @@ func crunch(src []byte, ctx *crunchCtx) []byte {
 }
 
 func usage() {
-	fmt.Println("TSCrunch 1.3.2 - binary cruncher, by Antonio Savona")
+	fmt.Println("TSCrunch 1.4 - binary cruncher, by Antonio Savona")
 	fmt.Println("Usage: tscrunch [-p] [-i] [-q] [-x[2] $addr] infile outfile")
 	fmt.Println(" -p  : input file is a prg, first 2 bytes are discarded.")
 	fmt.Println(" -x  $addr: creates a self extracting file (forces -p)")

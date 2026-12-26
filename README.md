@@ -1,4 +1,4 @@
-# TSCrunch
+# TSCrunch 1.4
 
 About
 =====
@@ -94,6 +94,27 @@ The C and Java encoders support a quick self-check flag to compare output size a
 
 This runs the Go version (if available) with the same options and prints the output sizes.
 
+Version 1.4
+===========
+
+- C and Go process one position at a time. Java reads the candidate rows directly.
+- All three encoders search using the last three bytes of the minimum match
+  and stop once the nearest maximum-length match is found.
+- **Repack raw and in-place data when upgrading to 1.4.** Use the matching
+  6502 or Z80 decoder. Older standalone streams are incompatible.
+- Raw streams start with the first token. In-place streams start with the
+  little-endian destination and one saved byte after the PRG load address.
+  Both use `$80` for 128 literal bytes and `$81` for 256 zeros. The
+  variable zero-run header is gone. The end marker remains `$20`.
+- Self-extracting PRGs now tune the literal length limit per file.
+
+For raw compression of the six games below, C took 58 ms (previously 506 ms) and Go took 115 ms
+(previously 297 ms). Peak resident memory fell from 27.9 to 5.2 MiB for C
+and from 98.6 to 13.1 MiB for Go. These are local macOS ARM64 measurements
+against 1.3.2, using C with `-O3` and Go 1.26.4. Times are medians of five
+passes, including process startup for each game. Memory is the maximum
+across individual processes. Results depend on the input and machine.
+
 Version 1.3.2
 =============
 
@@ -137,15 +158,17 @@ For inplace decrunching, please #define INPLACE before including the decruncher 
 		.import c64 "data.bin"
 
 
-decruncher.asm is the recommended decruncher for the general case, but other than it two alternative decrunchers are supplied: a small version, which saves some bytes at the cost of speed, and an extreme version which is generally marginally faster, but comes with a larger footprint. 
+Use `decrunch.asm` for general use, `decrunch_small.asm` when space is tight,
+and `decrunch_extreme.asm` for the fastest decoding on the benchmark corpus.
 
+The [Z80 decoder](extras/z80_decruncher.asm) includes calling instructions for both modes.
 
 Performance
 ===========
 
 The six-game KabutoCrunch cycle benchmark has been ported to this repository:
 
-    python tools/benchmark_cycles.py --json benchmarks/cycle-aware.json --csv benchmarks/cycle-aware.csv
+    python tools/benchmark_cycles.py --csv benchmarks/decoder-loops.csv
 
 It uses the same original games from the sibling working folders, builds the C
 encoder, assembles all three memory decoders, and verifies the output under a
@@ -153,11 +176,53 @@ encoder, assembles all three memory decoders, and verifies the output under a
 package. All six default games must be present; individual PRG paths can also be
 passed on the command line.
 
-The C, Go, and Java parsers use estimated 6502 cycles to select between parses
-with the same packed size. The stream format and decoders are unchanged. On the
-six games, packed size stays at 150,888 bytes and the extreme decoder improves
-from 5,550,884 to 5,523,956 cycles (0.49%). See
-[cycle-aware parsing](docs/cycle-aware-parsing.md) for the model and validation.
+The [previous release](benchmarks/cycle-aware.csv) packed the six games into
+150,888 bytes. [Version 1.4](benchmarks/decoder-loops.csv) uses 149,875 bytes,
+saving 1,013 bytes (0.67%). The following measurements use $0214 without INPLACE.
+
+| NMOS 6502 decoder | Bytes before / after | Cycles before | Cycles after | Cycles saved |
+|---|---:|---:|---:|---:|
+| Regular | 198 / 199 | 5,878,741 | 5,516,263 | 6.17% |
+| Small | 177 / 177 | 5,957,061 | 5,736,247 | 3.71% |
+| Extreme | 245 / 243 | 5,523,956 | 5,241,141 | 5.12% |
+
+Regular and extreme copy two bytes per full literal or LZ iteration.
+Regular and small reuse the RLE loop for 256 zeros. Extreme patches four
+absolute indexed stores spaced 64 bytes apart for each zero page.
+Results depend on data and branch placement. Four Koala pictures with
+shorter zero runs grew by 47 packed bytes in total.
+
+With INPLACE defined, the same games packed with `-i` took 5,792,125 cycles
+for regular (219 to 221 bytes), 6,012,034 for small (197 to 200 bytes), and
+5,543,705 for extreme (267 to 265 bytes).
+
+### Self-extracting PRGs
+
+The encoder tries literal limits of 31, 48, 80 and 96 bytes and keeps the
+first smallest result. A limit of N uses N+1 as the end marker and allows
+two-byte matches up to 125-N bytes back. The encoder patches the existing
+6502 CMP operand to match the end marker. For equal-size parses within a
+limit, it estimates cycles for the selected self-extractor. Relocation and
+page crossings are measured in the benchmark but excluded from the estimate.
+
+The six benchmark games use the same compact loaders as 1.3.2. File totals include
+the BASIC loader and relocation code. Cycles include relocation through the
+final jump under py65.
+
+| Mode | Loader bytes | Total bytes before / after | Cycles before / after |
+|---|---:|---:|---:|
+| `-x` | 232 | 152,274 / 151,505 | 8,175,205 / 8,053,421 |
+| `-x2` | 241 | 152,328 / 151,559 | 8,476,906 / 8,358,937 |
+| `-b -x` | 237 | 152,304 / 151,535 | 8,178,226 / 8,056,427 |
+
+Abbey saved 426 bytes, Fixit 317 and Pigquest 26. The other three retained
+their original sizes. All 18 runs decoded faster. The extra parses increased
+local `-x` encoding time across the six games from 56 to 207 ms in C and
+104 to 426 ms in Go. Use raw mode for standalone memory decoders because
+an SFX payload can depend on the comparison byte in its own loader.
+
+Run `python tools/verify_parsers.py --baseline-ref 16f7376` to compare
+C, Go and Java across five modes and execute the SFX programs under py65.
 
 TSCrunch is designed for ultra-fast decrunching while keeping a decent compression ratio. Being a byte-cruncher, it falls short of popular bit-crunchers, such as exomizer or B2, when comparing compression efficiency, but it is usually much faster at decoding. Furthermore, you can expect a 20% to 40% speed bump compared to popular byte-crunchers with similar compression efficiency.
 The following benchmark compares TSCrunch performance with those of a fast byte-cruncher, TinyCrunch, and a two fast bit-crunchers, B2 and dali, on a real-case compression scenario: Chopper Command, from the same author.

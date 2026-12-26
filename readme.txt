@@ -1,8 +1,8 @@
-TSCrunch V1.3.2
+TSCrunch V1.4
 
 by Antonio Savona
 
-July 2026
+December 2026
 
 
 About
@@ -156,6 +156,13 @@ Cycles per byte	16.08792872		24.15191951		36.12186388
 
 Changelog
 =========
+
+1.4
+-Faster match searches in C, Go and Java with reduced encoder memory use.
+-Optimized all three 6502 memory decoders and the Z80 decoder in extras/.
+-SFX selects a literal limit per file without increasing loader size.
+-Repack raw and in-place data with 1.4 and use the matching decoder. Older streams are incompatible.
+-Standalone streams omit the variable zero-run header. $80 copies 128 literals and $81 writes 256 zeros.
 
 1.3.2
 -Improved compression by fixing boundary cases in LZ and LZ2 candidate selection.

@@ -1,5 +1,7 @@
 # Cycle-aware parsing
 
+This note records the pre-1.4 parser measurements. See the [1.4 format and decoder results](../README.md#performance) for the current release.
+
 The C, Go, standalone Java and KickAssembler plugin Java encoders choose parses
 using packed bytes first, then estimated extreme-decoder cycles. The stream
 format, token ranges, assembly decoders, and SFX boot code are unchanged.

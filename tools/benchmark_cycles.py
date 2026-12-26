@@ -9,6 +9,7 @@ import csv
 import hashlib
 import importlib.metadata
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -23,7 +24,7 @@ ENTRY = 0x0200
 STOP = 0x0213
 STUB_SIZE = STOP - ENTRY + 1
 MAX_INSTRUCTIONS = 20_000_000
-KICKASS = pathlib.Path(r"C:\C64-Kickass-IDE\bin\KickAss.jar")
+KICKASS = pathlib.Path(os.environ.get("KICKASS_JAR", r"C:\C64-Kickass-IDE\bin\KickAss.jar"))
 DEFAULT_CASES = (
     ("kabutocrunch", PARENT / "kabutocrunch/game.prg"),
     ("crackpots", PARENT / "crackpots_working_folder/src/game.prg"),
@@ -120,8 +121,8 @@ def parse_stream(stream):
     """Decode and census the standard, non-inplace format independently."""
     if not stream:
         raise BenchmarkError("empty stream")
-    zero_length = stream[0] + 1
-    pos = 1
+    zero_length = 256
+    pos = 0
     output = bytearray()
     tokens = []
     while pos < len(stream):
@@ -133,7 +134,7 @@ def parse_stream(stream):
             if pos != len(stream):
                 raise BenchmarkError("trailing bytes after terminator")
             return bytes(output), tokens, zero_length
-        if command < 0x20:
+        if command < 0x20 or command == 0x80:
             if command == 0:
                 raise BenchmarkError("invalid zero-length literal")
             kind, length = "literal", command
@@ -335,7 +336,7 @@ def main():
     if args.csv:
         args.csv.parent.mkdir(parents=True, exist_ok=True)
         with args.csv.open("w", newline="") as file:
-            writer = csv.DictWriter(file, fieldnames=list(rows[0]))
+            writer = csv.DictWriter(file, fieldnames=list(rows[0]), lineterminator="\n")
             writer.writeheader()
             writer.writerows(rows)
     return 0

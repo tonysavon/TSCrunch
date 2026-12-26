@@ -9,7 +9,7 @@
 #include "boot_code.h"
 
 /*
- * TSCrunch v1.3.2 - C99 encoder
+ * TSCrunch v1.4 - C99 encoder
  * Drop-in CLI compatible with tscrunch.go
  */
 
@@ -22,7 +22,6 @@
 #define MINLZOFFSET     2
 #define LZOFFSET        256
 #define LONGLZOFFSET    32767
-#define LZ2OFFSET       94
 #define LZ2SIZE         2
 
 #define RLEMASK         0x81
@@ -54,18 +53,6 @@ typedef struct {
 } LZCandidates;
 
 typedef struct {
-    int dest;
-    int64_t cost;
-    Token token;
-} Edge;
-
-typedef struct {
-    Edge *edges;
-    int count;
-    int cap;
-} EdgeList;
-
-typedef struct {
     bool quiet;
     bool prg;
     bool sfx;
@@ -80,7 +67,7 @@ static int min_int(int a, int b) { return a < b ? a : b; }
 static int max_int(int a, int b) { return a > b ? a : b; }
 
 static void usage(void) {
-    printf("TSCrunch 1.3.2 - binary cruncher, by Antonio Savona\n");
+    printf("TSCrunch 1.4 - binary cruncher, by Antonio Savona\n");
     printf("Usage: tscrunch [-p] [-i] [-r] [-q] [-x[2] $addr] [--selfcheck] infile outfile\n");
     printf(" -p  : input file is a prg, first 2 bytes are discarded\n");
     printf(" -x  $addr: creates a self extracting file (forces -p)\n");
@@ -155,19 +142,6 @@ static long file_size(const char *path) {
     return sz;
 }
 
-static void edge_list_add(EdgeList *list, Edge edge) {
-    if (list->count >= list->cap) {
-        int new_cap = list->cap == 0 ? 8 : list->cap * 2;
-        Edge *new_edges = (Edge *)realloc(list->edges, (size_t)new_cap * sizeof(Edge));
-        if (!new_edges) {
-            return;
-        }
-        list->edges = new_edges;
-        list->cap = new_cap;
-    }
-    list->edges[list->count++] = edge;
-}
-
 static int find_optimal_zero(const uint8_t *src, int len) {
     int counts[257];
     int first_seen[257];
@@ -222,11 +196,11 @@ static int rle_length(const uint8_t *src, int len, int pos) {
     return x;
 }
 
-static int lz2_offset(const uint8_t *src, int len, int pos) {
+static int lz2_offset(const uint8_t *src, int len, int pos, int limit) {
     if (pos + LZ2SIZE > len) {
         return -1;
     }
-    int start = pos - LZ2OFFSET;
+    int start = pos - (125 - limit);
     if (start < 0) {
         start = 0;
     }
@@ -319,32 +293,38 @@ static LZCandidates find_lz_candidates(const uint8_t *src, int len, int pos, int
         x0 = 0;
     }
 
-    int j = prefix_previous ? prefix_previous[pos] : pos - 1;
-    while (j >= x0) {
-        if (memcmp(src + j, src + pos, (size_t)minlz) == 0) {
-            int offset = pos - j;
-            if (offset < MINLZOFFSET) {
-                continue;
-            }
-            int l = minlz;
-            while (pos + l < len && l < LONGESTLONGLZ && src[j + l] == src[pos + l]) {
-                l++;
-            }
+    /* Index the last triple of the required match. After a run this
+     * includes the first different byte, skipping uniform triples. */
+    int shift = minlz - MINLZ;
+    int anchor = pos + shift;
+    for (int k = prefix_previous ? prefix_previous[anchor] : anchor - 1;
+         k >= x0 + shift; k = prefix_previous ? prefix_previous[k] : k - 1) {
+        int j = k - shift;
+        int offset = pos - j;
+        if (offset < MINLZOFFSET || memcmp(src + j, src + pos, (size_t)minlz) != 0) {
+            continue;
+        }
+        int l = minlz;
+        while (pos + l < len && l < LONGESTLONGLZ && src[j + l] == src[pos + l]) {
+            l++;
+        }
 
-            if (offset < LZOFFSET) {
-                int short_length = min_int(l, LONGESTLZ);
-                if (short_length > candidates.short_match.size ||
-                    (short_length == candidates.short_match.size && offset < candidates.short_match.offset)) {
-                    candidates.short_match = make_lz(pos, short_length, offset);
-                }
-            }
-
-            if (l > candidates.long_match.size ||
-                (l == candidates.long_match.size && offset < candidates.long_match.offset)) {
-                candidates.long_match = make_lz(pos, l, offset);
+        if (offset < LZOFFSET) {
+            int short_length = min_int(l, LONGESTLZ);
+            if (short_length > candidates.short_match.size ||
+                (short_length == candidates.short_match.size && offset < candidates.short_match.offset)) {
+                candidates.short_match = make_lz(pos, short_length, offset);
             }
         }
-        j = prefix_previous ? prefix_previous[j] : j - 1;
+
+        if (l > candidates.long_match.size ||
+            (l == candidates.long_match.size && offset < candidates.long_match.offset)) {
+            candidates.long_match = make_lz(pos, l, offset);
+            /* Older matches cannot be nearer or extend past this limit. */
+            if (l == LONGESTLONGLZ || pos + l == len) {
+                break;
+            }
+        }
     }
     return candidates;
 }
@@ -368,11 +348,25 @@ static bool lz_is_long(const Token *t) {
     return (t->offset >= LZOFFSET) || (t->size > LONGESTLZ);
 }
 
-static int64_t token_cost(const Token *t) {
+static int64_t token_cost(const Token *t, const Options *opt) {
     /* Packed bytes dominate; ties use twice the estimated extreme-decoder
      * cycles. Length parity is included, page crossings are not modeled. */
     const int64_t mdiv = INT64_C(1) << 32;
     int64_t size = (int64_t)t->size;
+
+    /* Measured SFX loop costs, excluding page crossings and relocation. */
+    if (opt->sfx) {
+        int stack = opt->sfxmode;
+        switch (t->type) {
+            case TOKEN_LZ:
+                return (lz_is_long(t) ? 3 * mdiv + 78 : 2 * mdiv + 60 - stack)
+                       + (17 + stack) * size;
+            case TOKEN_RLE: return 2 * mdiv + 47 + stack + 11 * size;
+            case TOKEN_ZERORUN: return mdiv + 54 + stack + 11 * size;
+            case TOKEN_LZ2: return mdiv + 82;
+            case TOKEN_LITERAL: return mdiv * (size + 1) + 43 + (16 + 2 * stack) * size;
+        }
+    }
 
     switch (t->type) {
         case TOKEN_LZ:
@@ -446,7 +440,7 @@ static void append_bytes(uint8_t **buf, int *len, int *cap, const uint8_t *src, 
 static void emit_token(uint8_t **buf, int *len, int *cap, const uint8_t *src, const Token *t) {
     switch (t->type) {
         case TOKEN_LITERAL:
-            append_byte(buf, len, cap, (uint8_t)(LITERALMASK | (t->size & 0x1f)));
+            append_byte(buf, len, cap, (uint8_t)(LITERALMASK | t->size));
             append_bytes(buf, len, cap, src + t->pos, t->size);
             break;
         case TOKEN_RLE:
@@ -501,7 +495,7 @@ static bool parse_jmp(const char *s, uint16_t *out) {
     return true;
 }
 
-static uint8_t *crunch(const uint8_t *src, int len, const Options *opt, const uint8_t addr[2], int *out_len, int *optimal_run) {
+static uint8_t *crunch(const uint8_t *src, int len, const Options *opt, const uint8_t addr[2], int *out_len, int *optimal_run, int limit) {
     if (!src || len <= 0 || !out_len || !optimal_run) {
         return NULL;
     }
@@ -515,19 +509,32 @@ static uint8_t *crunch(const uint8_t *src, int len, const Options *opt, const ui
         work_len -= 1;
     }
 
-    *optimal_run = find_optimal_zero(work_src, work_len);
+    *optimal_run = opt->sfx ? find_optimal_zero(work_src, work_len) : 256;
 
-    int *starts = (int *)malloc((size_t)(work_len + 1) * sizeof(int));
-    if (!starts) {
+    int n = work_len;
+    int64_t *dist = (int64_t *)malloc((size_t)(n + 1) * sizeof(int64_t));
+    int *prev = (int *)malloc((size_t)(n + 1) * sizeof(int));
+    Token *prev_token = (Token *)malloc((size_t)(n + 1) * sizeof(Token));
+
+    if (!dist || !prev || !prev_token) {
+        free(dist);
+        free(prev);
+        free(prev_token);
         return NULL;
     }
-    EdgeList transitions = {0};
+
+    for (int i = 0; i <= n; i++) {
+        dist[i] = INT64_MAX / 4;
+        prev[i] = -1;
+    }
+    dist[0] = 0;
+
     int *prefix_previous = build_prefix_previous(work_src, work_len);
 
     const int max_token_size = 256;
 
     for (int i = 0; i < work_len; i++) {
-        starts[i] = transitions.count;
+        /* All edges point forward. Consume this row before building the next. */
         bool present[257];
         Token tokens[257];
         int max_size = 0;
@@ -594,7 +601,7 @@ static uint8_t *crunch(const uint8_t *src, int len, const Options *opt, const ui
             }
         }
 
-        int lz2 = lz2_offset(work_src, work_len, i);
+        int lz2 = lz2_offset(work_src, work_len, i, limit);
         if (lz2 > 0) {
             Token t;
             t.type = TOKEN_LZ2;
@@ -625,6 +632,7 @@ static uint8_t *crunch(const uint8_t *src, int len, const Options *opt, const ui
             }
         }
 
+        /* Specialized tokens are strictly cheaper than same-length literals. */
         for (int size = 1; size <= max_size; size++) {
             if (!present[size]) {
                 continue;
@@ -633,90 +641,50 @@ static uint8_t *crunch(const uint8_t *src, int len, const Options *opt, const ui
                 continue;
             }
             Token t = tokens[size];
-            Edge e;
-            e.dest = i + size;
-            e.token = t;
-            e.cost = token_cost(&t);
-            edge_list_add(&transitions, e);
-        }
-    }
-    starts[work_len] = transitions.count;
-    free(prefix_previous);
-
-    int n = work_len;
-    int64_t *dist = (int64_t *)malloc((size_t)(n + 1) * sizeof(int64_t));
-    int *prev = (int *)malloc((size_t)(n + 1) * sizeof(int));
-    Token *prev_token = (Token *)malloc((size_t)(n + 1) * sizeof(Token));
-
-    if (!dist || !prev || !prev_token) {
-        free(dist);
-        free(prev);
-        free(prev_token);
-        free(transitions.edges);
-        free(starts);
-        return NULL;
-    }
-
-    for (int i = 0; i <= n; i++) {
-        dist[i] = INT64_MAX / 4;
-        prev[i] = -1;
-    }
-    dist[0] = 0;
-
-    /* Every transition moves forward, so input positions are already a
-     * topological order. Generate missing literal edges on demand rather than
-     * storing them in the candidate graph. */
-    for (int u = 0; u < n; u++) {
-        if (dist[u] == INT64_MAX / 4) {
-            continue;
-        }
-        uint32_t specialized_literal_lengths = 0;
-        for (int ei = starts[u]; ei < starts[u + 1]; ei++) {
-            Edge *edge = &transitions.edges[ei];
-            int v = edge->dest;
-            int64_t alt = dist[u] + edge->cost;
+            int v = i + size;
+            int64_t alt = dist[i] + token_cost(&t, opt);
             bool better = alt < dist[v];
             if (alt == dist[v] && prev[v] >= 0) {
-                better = dist[u] < dist[prev[v]];
+                better = dist[i] < dist[prev[v]];
             }
             if (better) {
                 dist[v] = alt;
-                prev[v] = u;
-                prev_token[v] = edge->token;
-            }
-            if (edge->token.size <= LONGESTLITERAL) {
-                specialized_literal_lengths |= UINT32_C(1) << edge->token.size;
+                prev[v] = i;
+                prev_token[v] = t;
             }
         }
 
-        int literal_max = min_int(LONGESTLITERAL, n - u);
-        for (int size = 1; size <= literal_max; size++) {
-            if ((specialized_literal_lengths & (UINT32_C(1) << size)) != 0) {
+        int literal_max = min_int(limit, n - i);
+        // Standalone $80 adds one edge without searching lengths 32 through 127.
+        int count = literal_max + (!opt->sfx && n - i >= 128);
+        for (int index = 1; index <= count; index++) {
+            int size = index <= literal_max ? index : 128;
+            if (present[size]) {
                 continue;
             }
             Token literal;
             literal.type = TOKEN_LITERAL;
-            literal.pos = u;
+            literal.pos = i;
             literal.size = size;
             literal.offset = 0;
             literal.rlebyte = 0;
-            int v = u + size;
-            int64_t alt = dist[u] + token_cost(&literal);
+            int v = i + size;
+            int64_t alt = dist[i] + token_cost(&literal, opt);
             bool better = alt < dist[v];
             if (alt == dist[v] && prev[v] >= 0) {
-                better = dist[u] < dist[prev[v]];
+                better = dist[i] < dist[prev[v]];
             }
             if (better) {
                 dist[v] = alt;
-                prev[v] = u;
+                prev[v] = i;
                 prev_token[v] = literal;
             }
         }
     }
 
+    free(prefix_previous);
+
     if (prev[n] < 0) {
-        free(transitions.edges);
-        free(starts);
         free(dist);
         free(prev);
         free(prev_token);
@@ -730,8 +698,6 @@ static uint8_t *crunch(const uint8_t *src, int len, const Options *opt, const ui
 
     Token *token_list = (Token *)malloc((size_t)token_count * sizeof(Token));
     if (!token_list) {
-        free(transitions.edges);
-        free(starts);
         free(dist);
         free(prev);
         free(prev_token);
@@ -771,8 +737,6 @@ static uint8_t *crunch(const uint8_t *src, int len, const Options *opt, const ui
             remainder = (uint8_t *)malloc((size_t)remainder_len);
             if (!remainder) {
                 free(token_list);
-                free(transitions.edges);
-                free(starts);
                 free(dist);
                 free(prev);
                 free(prev_token);
@@ -784,8 +748,6 @@ static uint8_t *crunch(const uint8_t *src, int len, const Options *opt, const ui
             remainder = (uint8_t *)malloc(1);
             if (!remainder) {
                 free(token_list);
-                free(transitions.edges);
-                free(starts);
                 free(dist);
                 free(prev);
                 free(prev_token);
@@ -807,7 +769,6 @@ static uint8_t *crunch(const uint8_t *src, int len, const Options *opt, const ui
         int final_cap = 0;
 
         append_bytes(&final_out, &final_len, &final_cap, addr, 2);
-        append_byte(&final_out, &final_len, &final_cap, (uint8_t)(*optimal_run - 1));
         append_byte(&final_out, &final_len, &final_cap, remainder[0]);
         append_bytes(&final_out, &final_len, &final_cap, out, out_len_local);
 
@@ -816,17 +777,12 @@ static uint8_t *crunch(const uint8_t *src, int len, const Options *opt, const ui
         out = final_out;
         out_len_local = final_len;
     } else {
-        if (!opt->sfx) {
-            append_byte(&out, &out_len_local, &out_cap, (uint8_t)(*optimal_run - 1));
-        }
         for (int i = 0; i < token_count; i++) {
             emit_token(&out, &out_len_local, &out_cap, work_src, &token_list[i]);
         }
-        append_byte(&out, &out_len_local, &out_cap, (uint8_t)TERMINATOR);
+        append_byte(&out, &out_len_local, &out_cap, (uint8_t)(limit + 1));
     }
 
-    free(transitions.edges);
-    free(starts);
     free(dist);
     free(prev);
     free(prev_token);
@@ -923,11 +879,27 @@ int main(int argc, char **argv) {
 
     int optimal_run = LONGESTRLE;
     int crunched_len = 0;
-    uint8_t *crunched = crunch(crunch_src, crunch_len, &opt, addr, &crunched_len, &optimal_run);
+    uint8_t *crunched = crunch(crunch_src, crunch_len, &opt, addr, &crunched_len, &optimal_run, LONGESTLITERAL);
     if (!crunched) {
         fprintf(stderr, "Crunch failed\n");
         free(src);
         return 1;
+    }
+    /* In an SFX file the last token doubles as the decoder's CMP operand.
+     * Keep the standard split unless a wider literal range saves bytes. */
+    if (opt.sfx) {
+        static const int limits[] = {48, 80, 96};
+        for (size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
+            int length;
+            uint8_t *trial = crunch(crunch_src, crunch_len, &opt, addr, &length, &optimal_run, limits[i]);
+            if (trial && length < crunched_len) {
+                free(crunched);
+                crunched = trial;
+                crunched_len = length;
+            } else {
+                free(trial);
+            }
+        }
     }
     int file_len = crunched_len;
 
@@ -961,6 +933,7 @@ int main(int argc, char **argv) {
         }
         memcpy(boot_buf, boot_src, (size_t)boot_len);
 
+        boot_buf[opt.sfxmode == 0 ? 0x35 + gap : 0x3f] = crunched[crunched_len - 1];
         int sfx_file_len = boot_len + crunched_len;
         int start_address = 0x10000 - crunched_len;
         int transf_address = sfx_file_len + 0x6ff;

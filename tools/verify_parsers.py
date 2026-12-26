@@ -35,6 +35,34 @@ public class VerifyPlugin {
 '''
 
 
+def verify_sfx(image, prg):
+    """Run the SYS entry through the final JMP, including the relocation loop."""
+    cpu = bench.MPU(pc=0x080D)
+    bench.install_undocumented(cpu)
+
+    # Both loaders decrement the source page and compare it with A using DCP.
+    def dcp(mpu):
+        absolute = mpu.memory[mpu.pc - 1] == 0xCF
+        operand = mpu.AbsoluteAddr if absolute else mpu.ZeroPageAddr
+        address = operand()
+        mpu.memory[address] = (mpu.memory[address] - 1) & 255
+        mpu.opCMPR(operand, mpu.a)
+        mpu.pc += 2 if absolute else 1
+
+    for opcode, cycles in ((0xC7, 5), (0xCF, 6)):
+        cpu.instruct[opcode] = dcp
+        cpu.cycletime[opcode] = cycles
+    destination = int.from_bytes(prg[:2], "little")
+    cpu.memory[0x0801:0x0801 + len(image) - 2] = image[2:]
+    while cpu.pc != destination:
+        if cpu.processorCycles > 4_000_000:
+            raise bench.BenchmarkError("SFX failed to reach its jump address")
+        cpu.step()
+    if bytes(cpu.memory[destination:destination + len(prg) - 2]) != prg[2:]:
+        raise bench.BenchmarkError("SFX decompressed data differs from input")
+    return cpu.processorCycles
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plugin-root", type=pathlib.Path)
@@ -48,6 +76,8 @@ def main():
         baseline_source = temp / "baseline.c"
         baseline_source.write_bytes(subprocess.check_output(
             ["git", "show", f"{args.baseline_ref}:tscrunch.c"], cwd=bench.ROOT))
+        (temp / "boot_code.h").write_bytes(subprocess.check_output(
+            ["git", "show", f"{args.baseline_ref}:boot_code.h"], cwd=bench.ROOT))
         baseline_dir = temp / "baseline"
         baseline_dir.mkdir()
         baseline = bench.build_encoder(baseline_dir, baseline_source)
@@ -96,6 +126,16 @@ def main():
                 bench.run([baseline, "-q", *flags, path, old])
                 if any(data != outputs["c"] for data in outputs.values()):
                     raise bench.BenchmarkError(f"encoder output mismatch: {name}/{mode}")
+                if mode == "raw":
+                    # The SFX fallback uses the previous raw grammar without its header.
+                    raw_size = len(old.read_bytes()) - 1
+                if mode.startswith("sfx"):
+                    stub, operand = {"sfx": (232, 0x35), "sfx-stack": (241, 0x3f),
+                                     "sfx-blank": (237, 0x3a)}[mode]
+                    image = outputs["c"]
+                    if len(image) > stub + raw_size or image[operand] != image[-1]:
+                        raise bench.BenchmarkError(f"SFX size or terminator mismatch: {name}/{mode}")
+                    verify_sfx(outputs["c"], prg)
                 if len(outputs["c"]) > len(old.read_bytes()):
                     raise bench.BenchmarkError(f"packed size regression: {name}/{mode}")
                 if mode == "raw" and bench.parse_stream(outputs["c"])[0] != prg[2:]:
@@ -107,7 +147,7 @@ def main():
                         raise bench.BenchmarkError(f"plugin API mismatch: {name}/{mode}")
                 records.append({"case": name, "mode": mode, "packed": len(outputs["c"]),
                                 "baseline_packed": len(old.read_bytes())})
-            print(f"{name}: five modes byte-identical across C/Go/Java; no size regressions", flush=True)
+            print(f"{name}: five modes byte-identical across C/Go/Java; SFX execution verified", flush=True)
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps(records, indent=2) + "\n")

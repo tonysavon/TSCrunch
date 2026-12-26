@@ -1,7 +1,6 @@
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Paths;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.stream.IntStream;
 
@@ -15,7 +14,6 @@ public class TSCrunch {
     private static final int MINLZOFFSET = 2;
     private static final int LZOFFSET = 256;
     private static final int LONGLZOFFSET = 32767;
-    private static final int LZ2OFFSET = 94;
     private static final int LZ2SIZE = 2;
 
     private static final int RLEMASK = 0x81;
@@ -191,7 +189,7 @@ public class TSCrunch {
 
 
     private static void usage() {
-        System.out.println("TSCrunch 1.3.2 - binary cruncher, by Antonio Savona");
+        System.out.println("TSCrunch 1.4 - binary cruncher, by Antonio Savona");
         System.out.println("Usage: tscrunch [-p] [-i] [-r] [-q] [-x[2] $addr] [--selfcheck] infile outfile");
         System.out.println(" -p  : input file is a prg, first 2 bytes are discarded");
         System.out.println(" -x  $addr: creates a self extracting file (forces -p)");
@@ -260,11 +258,11 @@ public class TSCrunch {
         return x;
     }
 
-    private static int lz2Offset(byte[] src, int pos) {
+    private static int lz2Offset(byte[] src, int pos, int limit) {
         if (pos + LZ2SIZE > src.length) {
             return -1;
         }
-        int start = pos - LZ2OFFSET;
+        int start = pos - (125 - limit);
         if (start < 0) {
             start = 0;
         }
@@ -342,7 +340,10 @@ public class TSCrunch {
             x0 = 0;
         }
 
-        for (int j = prefixPrevious[pos]; j >= x0; j = prefixPrevious[j]) {
+        // Anchor at the end of the required match to skip uniform triples inside runs.
+        int shift = minlz - MINLZ;
+        for (int k0 = prefixPrevious[pos + shift]; k0 >= x0 + shift; k0 = prefixPrevious[k0]) {
+            int j = k0 - shift;
             boolean match = true;
             for (int k = 0; k < minlz; k++) {
                 if (src[j + k] != src[pos + k]) {
@@ -374,6 +375,10 @@ public class TSCrunch {
             if (l > candidates.longMatch.size ||
                 (l == candidates.longMatch.size && offset < candidates.longMatch.offset)) {
                 candidates.longMatch = makeLz(pos, l, offset);
+                // The prefix chain visits nearer matches first.
+                if (l == LONGESTLONGLZ || pos + l == src.length) {
+                    break;
+                }
             }
         }
         return candidates;
@@ -398,7 +403,21 @@ public class TSCrunch {
         return (t.offset >= LZOFFSET) || (t.size > LONGESTLZ);
     }
 
-    private static long tokenCost(Token t) {
+    private static long tokenCost(Token t, Options opt) {
+        // SFX cycles without page crossings. Packed size remains the primary cost.
+        if (opt.sfx) {
+            long unit = 1L << 32;
+            int stack = opt.sfxmode;
+            switch (t.type) {
+                case LZ:
+                    return (lzIsLong(t) ? 3 * unit + 78 : 2 * unit + 60 - stack)
+                            + (17 + stack) * t.size;
+                case RLE: return 2 * unit + 47 + stack + 11 * t.size;
+                case ZERORUN: return unit + 54 + stack + 11 * t.size;
+                case LZ2: return unit + 82;
+                case LITERAL: return literalCost(t.size, opt);
+            }
+        }
         // Packed bytes dominate; ties use twice the estimated extreme-decoder
         // cycles. Length parity is included, page crossings are not modeled.
         long mdiv = 1L << 32;
@@ -416,13 +435,16 @@ public class TSCrunch {
             case LZ2:
                 return mdiv + 148;
             case LITERAL:
-                return literalCost(t.size);
+                return literalCost(t.size, opt);
             default:
                 return mdiv * 10;
         }
     }
 
-    private static long literalCost(int length) {
+    private static long literalCost(int length, Options opt) {
+        if (opt.sfx) {
+            return (1L << 32) * (length + 1) + 43 + (16 + 2 * opt.sfxmode) * length;
+        }
         long size = length;
         return (1L << 32) * (size + 1) + 78 + 29 * size + 5 * (size & 1);
     }
@@ -447,7 +469,7 @@ public class TSCrunch {
     private static void emitToken(ByteBuilder out, byte[] src, Token t) {
         switch (t.type) {
             case LITERAL:
-                out.appendByte(LITERALMASK | (t.size & 0x1f));
+                out.appendByte(LITERALMASK | t.size);
                 out.appendBytes(src, t.pos, t.size);
                 break;
             case RLE:
@@ -528,17 +550,6 @@ public class TSCrunch {
             }
         }
 
-        int lz2 = lz2Offset(src, pos);
-        if (lz2 > 0) {
-            Token t = new Token();
-            t.type = TokenType.LZ2;
-            t.pos = pos;
-            t.size = LZ2SIZE;
-            t.offset = lz2;
-            tokens[t.size] = t;
-            present[t.size] = true;
-            maxSize = maxInt(maxSize, t.size);
-        }
         if (zeroRunAt(src, pos, optimalRun)) {
             Token t = new Token();
             t.type = TokenType.ZERORUN;
@@ -551,7 +562,10 @@ public class TSCrunch {
             }
         }
 
-        int count = 0;
+        // Keep the two-byte RLE fallback for splits that exclude this LZ2.
+        int lz2 = optimalRun == LZ2SIZE && present[LZ2SIZE] && tokens[LZ2SIZE].type == TokenType.ZERORUN
+                ? -1 : lz2Offset(src, pos, LONGESTLITERAL);
+        int count = lz2 > 0 ? 1 : 0;
         for (int size = 1; size <= maxSize; size++) {
             if (present[size]) {
                 count++;
@@ -563,6 +577,14 @@ public class TSCrunch {
             if (present[size]) {
                 row[index++] = tokens[size];
             }
+        }
+        if (lz2 > 0) {
+            Token t = new Token();
+            t.type = TokenType.LZ2;
+            t.pos = pos;
+            t.size = LZ2SIZE;
+            t.offset = lz2;
+            row[index] = t;
         }
         return row;
     }
@@ -582,25 +604,32 @@ public class TSCrunch {
             workSrc = Arrays.copyOf(workSrc, workLen);
         }
 
-        int optimalRun = findOptimalZero(workSrc);
+        int optimalRun = opt.sfx ? findOptimalZero(workSrc) : 256;
         optimalRunOut[0] = optimalRun;
 
         int[] prefixPrevious = buildPrefixPrevious(workSrc);
-        int[] starts = new int[workLen + 1];
-        ArrayList<Token> transitions = new ArrayList<>();
         Token[][] rows = new Token[workLen][];
         final byte[] candidateSource = workSrc;
         final int candidateOptimalRun = optimalRun;
         IntStream.range(0, workLen).parallel().forEach(i ->
             rows[i] = buildCandidateRow(candidateSource, i, candidateOptimalRun, prefixPrevious));
-        for (int i = 0; i < workLen; i++) {
-            starts[i] = transitions.size();
-            for (Token transition : rows[i]) {
-                transitions.add(transition);
+
+        // Match discovery is shared by every candidate split.
+        byte[] best = parseRows(workSrc, rows, opt, addr, remainderByte, LONGESTLITERAL);
+        if (opt.sfx && best != null) {
+            for (int limit : new int[] {48, 80, 96}) {
+                byte[] trial = parseRows(workSrc, rows, opt, addr, remainderByte, limit);
+                if (trial != null && trial.length < best.length) {
+                    best = trial;
+                }
             }
         }
-        starts[workLen] = transitions.size();
+        return best;
+    }
 
+    private static byte[] parseRows(byte[] workSrc, Token[][] rows, Options opt, byte[] addr,
+                                    byte remainderByte, int limit) {
+        int workLen = workSrc.length;
         int n = workLen;
         long[] dist = new long[n + 1];
         int[] prev = new int[n + 1];
@@ -617,10 +646,12 @@ public class TSCrunch {
                 continue;
             }
             int specializedLiteralLengths = 0;
-            for (int ti = starts[u]; ti < starts[u + 1]; ti++) {
-                Token transition = transitions.get(ti);
+            for (Token transition : rows[u]) {
+                if (transition.type == TokenType.LZ2 && transition.offset > 125 - limit) {
+                    continue;
+                }
                 int v = u + transition.size;
-                long alt = dist[u] + tokenCost(transition);
+                long alt = dist[u] + tokenCost(transition, opt);
                 boolean better = alt < dist[v];
                 if (alt == dist[v] && prev[v] >= 0) {
                     better = dist[u] < dist[prev[v]];
@@ -635,13 +666,16 @@ public class TSCrunch {
                 }
             }
 
-            int literalMax = minInt(LONGESTLITERAL, n - u);
-            for (int size = 1; size <= literalMax; size++) {
-                if ((specializedLiteralLengths & (1 << size)) != 0) {
+            int literalMax = minInt(limit, n - u);
+            // Standalone $80 is a literal of exactly 128 bytes.
+            int count = literalMax + (!opt.sfx && n - u >= 128 ? 1 : 0);
+            for (int index = 1; index <= count; index++) {
+                int size = index <= literalMax ? index : 128;
+                if (size <= LONGESTLITERAL && (specializedLiteralLengths & (1 << size)) != 0) {
                     continue;
                 }
                 int v = u + size;
-                long alt = dist[u] + literalCost(size);
+                long alt = dist[u] + literalCost(size, opt);
                 boolean better = alt < dist[v];
                 if (alt == dist[v] && prev[v] >= 0) {
                     better = dist[u] < dist[prev[v]];
@@ -712,20 +746,16 @@ public class TSCrunch {
 
             ByteBuilder finalOut = new ByteBuilder();
             finalOut.appendBytes(addr, 0, 2);
-            finalOut.appendByte(optimalRun - 1);
             finalOut.appendByte(remainder[0] & 0xff);
             byte[] payload = out.toArray();
             finalOut.appendBytes(payload, 0, payload.length);
             return finalOut.toArray();
         }
 
-        if (!opt.sfx) {
-            out.appendByte(optimalRun - 1);
-        }
         for (Token token : tokenList) {
             emitToken(out, workSrc, token);
         }
-        out.appendByte(TERMINATOR);
+        out.appendByte(limit + 1);
         return out.toArray();
     }
 
@@ -888,6 +918,8 @@ byte[] bootSrc;
             }
 
             byte[] bootBuf = Arrays.copyOf(bootSrc, bootSrc.length);
+            // The payload terminator is also the loader's CMP immediate.
+            bootBuf[opt.sfxmode == 0 ? 0x35 + gap : 0x3f] = crunched[crunched.length - 1];
             int fileLen = bootBuf.length + crunchedLen;
             int startAddress = 0x10000 - crunchedLen;
             int transfAddress = fileLen + 0x6ff;
