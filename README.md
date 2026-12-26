@@ -107,13 +107,7 @@ Version 1.4
   Both use `$80` for 128 literal bytes and `$81` for 256 zeros. The
   variable zero-run header is gone. The end marker remains `$20`.
 - Self-extracting PRGs now tune the literal length limit per file.
-
-For raw compression of the six games below, C took 58 ms (previously 506 ms) and Go took 115 ms
-(previously 297 ms). Peak resident memory fell from 27.9 to 5.2 MiB for C
-and from 98.6 to 13.1 MiB for Go. These are local macOS ARM64 measurements
-against 1.3.2, using C with `-O3` and Go 1.26.4. Times are medians of five
-passes, including process startup for each game. Memory is the maximum
-across individual processes. Results depend on the input and machine.
+- Optimized the 6502 copy loops and added a Z80 decoder in `extras/`.
 
 Version 1.3.2
 =============
@@ -176,25 +170,24 @@ encoder, assembles all three memory decoders, and verifies the output under a
 package. All six default games must be present; individual PRG paths can also be
 passed on the command line.
 
-The [1.3.2 release](benchmarks/baseline.csv) packed the six games into
-150,888 bytes. [Version 1.4](benchmarks/decoder-loops.csv) uses 149,875 bytes,
-saving 1,013 bytes (0.67%). The following measurements use $0214 without INPLACE.
+TSCrunch 1.4 packs the [six games](benchmarks/decoder-loops.csv) into
+149,875 bytes. The table shows decoder sizes and total cycles at `$0214`
+for raw streams and in-place streams packed with `-i`.
 
-| NMOS 6502 decoder | Bytes before / after | Cycles before | Cycles after | Cycles saved |
+| NMOS 6502 decoder | Raw bytes | Raw cycles | In-place bytes | In-place cycles |
 |---|---:|---:|---:|---:|
-| Regular | 198 / 199 | 5,901,902 | 5,516,263 | 6.53% |
-| Small | 177 / 177 | 5,979,258 | 5,736,247 | 4.06% |
-| Extreme | 245 / 243 | 5,550,884 | 5,241,141 | 5.58% |
+| Regular | 199 | 5,516,263 | 221 | 5,792,125 |
+| Small | 177 | 5,736,247 | 200 | 6,012,034 |
+| Extreme | 243 | 5,241,141 | 265 | 5,543,705 |
 
 Regular and extreme copy two bytes per full literal or LZ iteration.
 Regular and small reuse the RLE loop for 256 zeros. Extreme patches four
 absolute indexed stores spaced 64 bytes apart for each zero page.
-Results depend on data and branch placement. Four Koala pictures with
-shorter zero runs grew by 47 packed bytes in total.
+Results depend on data and branch placement.
 
-With INPLACE defined, the same games packed with `-i` took 5,792,125 cycles
-for regular (219 to 221 bytes), 6,012,034 for small (197 to 200 bytes), and
-5,543,705 for extreme (267 to 265 bytes).
+On macOS ARM64, raw compression of all six games took 58 ms in C (`-O3`)
+and 115 ms in Go 1.26.4. Peak resident memory per process reached 5.2 MiB
+and 13.1 MiB respectively. Times are medians of five passes including startup.
 
 ### Self-extracting PRGs
 
@@ -205,20 +198,17 @@ two-byte matches up to 125-N bytes back. The encoder patches the existing
 limit, it estimates cycles for the selected self-extractor. Relocation and
 page crossings are measured in the benchmark but excluded from the estimate.
 
-The six benchmark games use the same compact loaders as 1.3.2. File totals include
-the BASIC loader and relocation code. Cycles include relocation through the
-final jump under py65.
+File totals for the six games include the BASIC loader and relocation code.
+Cycles include relocation through the final jump under py65.
 
-| Mode | Loader bytes | Total bytes before / after | Cycles before / after |
+| Mode | Loader bytes | Total bytes | Total cycles |
 |---|---:|---:|---:|
-| `-x` | 232 | 152,274 / 151,505 | 8,175,205 / 8,053,421 |
-| `-x2` | 241 | 152,328 / 151,559 | 8,476,906 / 8,358,937 |
-| `-b -x` | 237 | 152,304 / 151,535 | 8,178,226 / 8,056,427 |
+| `-x` | 232 | 151,505 | 8,053,421 |
+| `-x2` | 241 | 151,559 | 8,358,937 |
+| `-b -x` | 237 | 151,535 | 8,056,427 |
 
-Abbey saved 426 bytes, Fixit 317 and Pigquest 26. The other three retained
-their original sizes. All 18 runs decoded faster. The extra parses increased
-local `-x` encoding time across the six games from 56 to 207 ms in C and
-104 to 426 ms in Go. Use raw mode for standalone memory decoders because
+Encoding all six games with `-x` took 207 ms in C and 426 ms in Go.
+Use raw mode for standalone memory decoders because
 an SFX payload can depend on the comparison byte in its own loader.
 
 Run `python tools/verify_parsers.py --baseline-ref 16f7376` to compare
@@ -227,10 +217,9 @@ C, Go and Java across five modes and execute the SFX programs under py65.
 ### Chopper Command
 
 TSCrunch 1.4 packs the 46,911-byte game into 12,499 bytes. Extreme decodes
-it in 708,709 cycles (15.11 cycles per byte), saving 45,060 cycles over
-Extreme in 1.3.2. Dali produces the smallest stream at 10,480 bytes.
+it in 708,709 cycles (15.11 cycles per byte). Dali produces the smallest stream at 10,480 bytes.
 
-![Chopper Command packed bytes and NMOS 6502 decode cycles for TSCrunch 1.4 and 1.3.2, TinyCrunch, Dali and B2](benchmark.png)
+![Chopper Command packed bytes and NMOS 6502 decode cycles for TSCrunch 1.4, TinyCrunch, Dali and B2](benchmark.png)
 
 [Full benchmark results](benchmarks/chopper-command.csv) include decoder
 sizes and cycles per byte. The input is the same PRG as the `kabutocrunch`

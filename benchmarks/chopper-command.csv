@@ -2,9 +2,6 @@ encoder,decoder,packed_bytes,cycles,cycles_per_byte,decoder_bytes
 TSCrunch 1.4,Extreme,12499,708709,15.1075,243
 TSCrunch 1.4,Regular,12499,754642,16.0867,199
 TSCrunch 1.4,Small,12499,776846,16.5600,177
-TSCrunch 1.3.2,Extreme,12500,753769,16.0681,245
-TSCrunch 1.3.2,Regular,12500,805963,17.1807,198
-TSCrunch 1.3.2,Small,12500,816409,17.4034,177
 TinyCrunch 1.2,Fast,15417,1133184,24.1560,159
 Dali 0.3,,10480,1385472,29.5341,262
 B2,,11181,1701883,36.2790,245
